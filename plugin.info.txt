@@ -1,0 +1,7 @@
+base   noagent
+author tracyhatemice
+email  tracyhatemice@users.noreply.github.com
+date   2026-11-20
+name   Noagent plugin
+desc   Redirect visitors to designated pages or URLs based on User-Agent and language.
+url    https://github.com/tracyhatemice/dokuwiki-plugin-noagent
