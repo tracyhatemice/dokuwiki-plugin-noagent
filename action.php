@@ -22,7 +22,9 @@ class action_plugin_noagent extends ActionPlugin
     /** @inheritDoc */
     public function register(EventHandler $controller)
     {
-        $controller->register_hook('DOKUWIKI_STARTED', 'BEFORE', $this, 'handleRedirect');
+        $controller->register_hook('ACTION_ACT_PREPROCESS', 'BEFORE', $this, 'handleRedirect', null, 100);
+        $controller->register_hook('ACTION_HEADERS_SEND', 'BEFORE', $this, 'handleHeadersSend');
+        $controller->register_hook('ACTION_EXPORT_POSTPROCESS', 'BEFORE', $this, 'handleExportPostprocess');
     }
 
     /**
@@ -39,43 +41,100 @@ class action_plugin_noagent extends ActionPlugin
     /**
      * Redirect matching visitors before DokuWiki dispatches the action.
      *
-     * @see https://www.dokuwiki.org/devel:events:DOKUWIKI_STARTED
-     * @param Event $event Event object
+     * Registered at sequence 100 on ACTION_ACT_PREPROCESS BEFORE so default-sequence
+     * hooks (e.g. crawler/ACL 404 guards) can refuse requests first while still
+     * running before any action preProcess() side effects.
+     *
+     * @see https://www.dokuwiki.org/devel:events:ACTION_ACT_PREPROCESS
+     * @param Event $event Event object, data is the normalized action name
      * @param mixed $param optional parameter passed when event was registered
      * @return void
      */
     public function handleRedirect(Event $event, $param)
     {
-        $url = $this->resolveRedirectUrl();
+        $act = act_clean($event->data);
+        $url = $this->resolveRedirectUrl($act);
         if ($url === null) {
             return;
         }
 
-        http_status(302);
-        send_redirect($url);
+        $rules = RuleMatcher::parseRules((string)$this->getConf('rules'));
+        $this->sendVaryHeader($this->getVaryTokens($rules));
+        $this->sendHeader('Cache-Control: private, no-store');
+        $this->sendHeader('Pragma: no-cache');
+        $this->sendStatus(302);
+        $event->preventDefault();
+        $event->stopPropagation();
+        $this->redirect($url);
+    }
+
+    /**
+     * Merge Vary headers into non-redirected export responses when rules are configured.
+     *
+     * @see https://www.dokuwiki.org/devel:events:ACTION_EXPORT_POSTPROCESS
+     * @param Event $event Event object, data contains associative 'headers' map
+     * @param mixed $param optional parameter passed when event was registered
+     * @return void
+     */
+    public function handleExportPostprocess(Event $event, $param)
+    {
+        if (!is_array($event->data) || !isset($event->data['headers']) || !is_array($event->data['headers'])) {
+            return;
+        }
+
+        $rules = RuleMatcher::parseRules((string)$this->getConf('rules'));
+        if ($rules === []) {
+            return;
+        }
+
+        $existingVary = [];
+        foreach ($event->data['headers'] as $name => $value) {
+            if (is_string($name) && strcasecmp($name, 'Vary') === 0) {
+                if (is_string($value)) {
+                    $existingVary[] = 'Vary: ' . $value;
+                }
+                unset($event->data['headers'][$name]);
+            }
+        }
+
+        $event->data['headers']['Vary'] = $this->mergeVaryTokens($existingVary, $this->getVaryTokens($rules));
+    }
+
+    /**
+     * Merge Vary headers into non-redirected HTML responses when rules are configured
+     * so shared caches do not serve a normal response to a User-Agent that should redirect.
+     *
+     * @see https://www.dokuwiki.org/devel:events:ACTION_HEADERS_SEND
+     * @param Event $event Event object, data is the outgoing header list
+     * @param mixed $param optional parameter passed when event was registered
+     * @return void
+     */
+    public function handleHeadersSend(Event $event, $param)
+    {
+        if (!is_array($event->data)) {
+            return;
+        }
+
+        $rules = RuleMatcher::parseRules((string)$this->getConf('rules'));
+        if ($rules === []) {
+            return;
+        }
+
+        $event->data = $this->mergeVaryInHeaderList($event->data, $this->getVaryTokens($rules));
     }
 
     /**
      * Resolve the redirect URL for the current request, or null if no redirect applies.
      *
+     * @param string|null $act optional action name override (defaults to global $ACT)
      * @return string|null
      */
-    public function resolveRedirectUrl(): ?string
+    public function resolveRedirectUrl(?string $act = null): ?string
     {
         global $ID, $ACT, $INPUT;
 
-        $act = act_clean($ACT);
-        if ($this->shouldSkipAdmin($act)) {
-            return null;
-        }
-
-        $currentId = (string)$ID;
-        if ($this->isExcludedPage($currentId)) {
-            return null;
-        }
-
-        $userAgent = $INPUT->server->str('HTTP_USER_AGENT');
-        if ($userAgent === '') {
+        $act = act_clean($act ?? $ACT);
+        if ($this->shouldSkipAction($act)) {
             return null;
         }
 
@@ -84,8 +143,21 @@ class action_plugin_noagent extends ActionPlugin
             return null;
         }
 
-        $preferredLangs = $this->getPreferredLanguages($currentId);
-        $rule = RuleMatcher::match($rules, $userAgent, $preferredLangs);
+        $userAgent = $INPUT->server->str('HTTP_USER_AGENT');
+        if ($userAgent === '') {
+            return null;
+        }
+
+        $currentId = (string)$ID;
+        if ($this->isExcludedPage($currentId)) {
+            return null;
+        }
+
+        $rule = RuleMatcher::match(
+            $rules,
+            $userAgent,
+            fn(): array => $this->getPreferredLanguages($currentId)
+        );
         if ($rule === null) {
             return null;
         }
@@ -109,6 +181,24 @@ class action_plugin_noagent extends ActionPlugin
         }
 
         return @preg_match('/' . $pattern . '/ui', ':' . $id) === 1;
+    }
+
+    /**
+     * Whether redirecting should be skipped for the current action.
+     *
+     * Always exempts logout so matched non-admin users can sign out, in addition
+     * to administrator exemptions.
+     *
+     * @param string $act normalized action name
+     * @return bool
+     */
+    protected function shouldSkipAction(string $act): bool
+    {
+        if ($act === 'logout') {
+            return true;
+        }
+
+        return $this->shouldSkipAdmin($act);
     }
 
     /**
@@ -174,7 +264,7 @@ class action_plugin_noagent extends ActionPlugin
         $target = $rule['target'];
 
         if (preg_match('#^https?://#i', $target)) {
-            return $target;
+            return RuleMatcher::isValidExternalUrl($target) ? $target : null;
         }
 
         $fragment = '';
@@ -224,6 +314,8 @@ class action_plugin_noagent extends ActionPlugin
      */
     protected function translateTargetPage(string $basePage, string $currentId): ?string
     {
+        global $INPUT;
+
         $helper = $this->getTranslationHelper();
         if ($helper === null) {
             return $basePage;
@@ -253,8 +345,11 @@ class action_plugin_noagent extends ActionPlugin
             }
         }
 
-        $lc = method_exists($helper, 'getBrowserLang') ? $helper->getBrowserLang() : false;
-        if ($lc === false && method_exists($helper, 'getLangPart')) {
+        $lc = false;
+        if (trim($INPUT->server->str('HTTP_ACCEPT_LANGUAGE')) !== '' && method_exists($helper, 'getBrowserLang')) {
+            $lc = $helper->getBrowserLang();
+        }
+        if ((!is_string($lc) || $lc === '') && method_exists($helper, 'getLangPart')) {
             $pageLang = (string)$helper->getLangPart($currentId);
             if ($pageLang !== '') {
                 $lc = $pageLang;
@@ -271,12 +366,165 @@ class action_plugin_noagent extends ActionPlugin
             return $basePage;
         }
 
-        // Fall back to the base page when the translated target does not exist yet
-        if (page_exists($translatedId) || !page_exists($basePage)) {
+        // Fall back to the base page when the translated target is hidden, unreadable, or missing
+        if (
+            !isHiddenPage($translatedId)
+            && auth_quickaclcheck($translatedId) >= AUTH_READ
+            && (page_exists($translatedId) || !page_exists($basePage))
+        ) {
             return $translatedId;
         }
 
         return $basePage;
+    }
+
+    /**
+     * Determine which request headers affect redirect decisions for the given rule set.
+     *
+     * @param array<int, array{pattern: string, target: string, langs: string[]}> $rules
+     * @return string[]
+     */
+    protected function getVaryTokens(array $rules): array
+    {
+        $tokens = ['User-Agent'];
+        if (RuleMatcher::hasLanguageDependentRules($rules) || (bool)$this->getConf('use_translation')) {
+            $tokens[] = 'Accept-Language';
+        }
+        return $tokens;
+    }
+
+    /**
+     * Merge required Vary tokens with any existing Vary headers in a header list.
+     *
+     * @param string[] $existingHeaders
+     * @param string[] $requiredTokens
+     * @return string merged Vary header value
+     */
+    protected function mergeVaryTokens(array $existingHeaders, array $requiredTokens): string
+    {
+        $tokens = [];
+        $seen = [];
+
+        foreach ($existingHeaders as $header) {
+            if (!is_string($header) || !preg_match('/^Vary\s*:(.*)$/i', $header, $match)) {
+                continue;
+            }
+            foreach (explode(',', $match[1]) as $token) {
+                $token = trim($token);
+                if ($token === '') {
+                    continue;
+                }
+                if ($token === '*') {
+                    return '*';
+                }
+                $key = strtolower($token);
+                if (!isset($seen[$key])) {
+                    $seen[$key] = true;
+                    $tokens[] = $token;
+                }
+            }
+        }
+
+        foreach ($requiredTokens as $token) {
+            $key = strtolower($token);
+            if (!isset($seen[$key])) {
+                $seen[$key] = true;
+                $tokens[] = $token;
+            }
+        }
+
+        return implode(', ', $tokens);
+    }
+
+    /**
+     * Merge required Vary tokens into an ACTION_HEADERS_SEND header list.
+     *
+     * @param string[] $headers
+     * @param string[] $requiredTokens
+     * @return string[]
+     */
+    protected function mergeVaryInHeaderList(array $headers, array $requiredTokens): array
+    {
+        $mergedValue = $this->mergeVaryTokens($headers, $requiredTokens);
+        $result = [];
+        $replaced = false;
+
+        foreach ($headers as $header) {
+            if (is_string($header) && preg_match('/^Vary\s*:/i', $header)) {
+                if (!$replaced) {
+                    $result[] = 'Vary: ' . $mergedValue;
+                    $replaced = true;
+                }
+                continue;
+            }
+            $result[] = $header;
+        }
+
+        if (!$replaced) {
+            $result[] = 'Vary: ' . $mergedValue;
+        }
+
+        return $result;
+    }
+
+    /**
+     * Emit a merged Vary response header combining any previously queued Vary headers.
+     *
+     * @param string[] $tokens
+     * @return void
+     */
+    protected function sendVaryHeader(array $tokens): void
+    {
+        $merged = $this->mergeVaryTokens($this->getSentHeaders(), $tokens);
+        $this->sendHeader('Vary: ' . $merged, true);
+    }
+
+    /**
+     * Send an HTTP response header when headers have not yet been sent.
+     *
+     * @param string $header
+     * @param bool $replace
+     * @return void
+     */
+    protected function sendHeader(string $header, bool $replace = true): void
+    {
+        if (!headers_sent()) {
+            header($header, $replace);
+        }
+    }
+
+    /**
+     * Send an HTTP response status code.
+     *
+     * @param int $status
+     * @return void
+     */
+    protected function sendStatus(int $status): void
+    {
+        if (!headers_sent()) {
+            http_status($status);
+        }
+    }
+
+    /**
+     * Send an HTTP redirect via DokuWiki core.
+     *
+     * @param string $url
+     * @return void
+     */
+    protected function redirect(string $url): void
+    {
+        send_redirect($url);
+    }
+
+    /**
+     * Return the list of response headers already queued by PHP.
+     *
+     * @return string[]
+     */
+    protected function getSentHeaders(): array
+    {
+        return headers_list();
     }
 
     /**

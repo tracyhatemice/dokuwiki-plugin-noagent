@@ -162,4 +162,111 @@ class RuleMatcherTest extends DokuWikiTest
         $this->assertSame('desktop_notice', RuleMatcher::match($rules, $desktop, $zh)['target']);
         $this->assertSame('zh:mobile_notice', RuleMatcher::match($rules, $mobile, $zh)['target']);
     }
+
+    public function testNormalizeUserAgentCapsLengthOnUtf8BoundaryAndScrubsInvalidBytes(): void
+    {
+        $rules = RuleMatcher::parseRules('InAppBrowser unsupported');
+
+        // Invalid UTF-8 bytes must not make /u regex fail and bypass matching
+        $invalidUtf8Ua = "\xFF\xFE InAppBrowser/2.1";
+        $this->assertSame('unsupported', RuleMatcher::match($rules, $invalidUtf8Ua)['target']);
+
+        // 1023 ASCII bytes + 3-byte UTF-8 char '中' straddling byte 1024 + trailing token beyond cap
+        $overlongUa = str_repeat('a', RuleMatcher::MAX_USER_AGENT_BYTES - 1) . '中InAppBrowser/2.1';
+        $normalized = RuleMatcher::normalizeUserAgent($overlongUa);
+        $this->assertLessThanOrEqual(RuleMatcher::MAX_USER_AGENT_BYTES, strlen($normalized));
+        $this->assertTrue(mb_check_encoding($normalized, 'UTF-8'));
+        $this->assertNull(RuleMatcher::match($rules, $overlongUa));
+    }
+
+    public function testParseAcceptLanguageCapsBytesAndEntryCount(): void
+    {
+        // Build 60 distinct valid BCP 47 language tags (< 512 bytes total to isolate entry cap)
+        $tags = [];
+        for ($i = 0; $i < 60; $i++) {
+            $tags[] = sprintf('en-r%02d', $i);
+        }
+        $manyEntries = RuleMatcher::parseAcceptLanguage(implode(',', $tags));
+        $this->assertCount(RuleMatcher::MAX_ACCEPT_LANGUAGE_ENTRIES, $manyEntries);
+
+        // Tail tag past MAX_ACCEPT_LANGUAGE_BYTES with < 32 entries isolates the byte cap
+        $longHeader = 'en-US;q=0.8,' . str_repeat(' ', RuleMatcher::MAX_ACCEPT_LANGUAGE_BYTES) . ',ja;q=1.0';
+        $parsedLong = RuleMatcher::parseAcceptLanguage($longHeader);
+        $this->assertSame(['en-us' => 0.8], $parsedLong);
+
+        // Mid-entry truncation at byte 512 must discard the cut entry instead of promoting q=0 to q=1.0
+        $prefix = 'en-US;q=0.8,' . str_repeat(' ', RuleMatcher::MAX_ACCEPT_LANGUAGE_BYTES - 15) . ',zh';
+        $this->assertSame(RuleMatcher::MAX_ACCEPT_LANGUAGE_BYTES, strlen($prefix));
+        $midCutHeader = $prefix . ';q=0';
+        $this->assertSame(['en-us' => 0.8], RuleMatcher::parseAcceptLanguage($midCutHeader));
+
+        // Single entry spanning past 512 bytes with ;q=0 beyond cap must be discarded
+        $singleOverlong = 'zh' . str_repeat(' ', RuleMatcher::MAX_ACCEPT_LANGUAGE_BYTES) . ';q=0';
+        $this->assertSame([], RuleMatcher::parseAcceptLanguage($singleOverlong));
+    }
+
+    public function testMatchDefersCallablePreferredLangsUntilLanguageRuleMatches(): void
+    {
+        $rules = RuleMatcher::parseRules(
+            "DesktopApp desktop_notice\n"
+            . "lang:en InAppBrowser en:unsupported\n"
+            . "lang:zh InAppBrowser zh:unsupported\n"
+            . "InAppBrowser unsupported\n"
+        );
+
+        $calls = 0;
+        $resolver = static function () use (&$calls): array {
+            $calls++;
+            return RuleMatcher::parseAcceptLanguage('zh-CN,zh;q=0.9,en;q=0.8');
+        };
+
+        // Non-matching UA must not call resolver
+        $this->assertNull(RuleMatcher::match($rules, 'Mozilla/5.0 Chrome/129.0', $resolver));
+        $this->assertSame(0, $calls);
+
+        // Unconditional matching rule must not call resolver
+        $this->assertSame('desktop_notice', RuleMatcher::match($rules, 'DesktopApp/1.0', $resolver)['target']);
+        $this->assertSame(0, $calls);
+
+        // Multiple matching lang: rules must invoke resolver exactly once
+        $this->assertSame('zh:unsupported', RuleMatcher::match($rules, 'InAppBrowser/2.1', $resolver)['target']);
+        $this->assertSame(1, $calls);
+    }
+
+    public function testHasLanguageDependentRulesAndExternalUrlValidation(): void
+    {
+        $this->assertFalse(RuleMatcher::hasLanguageDependentRules([]));
+        $this->assertFalse(RuleMatcher::hasLanguageDependentRules(RuleMatcher::parseRules('InAppBrowser unsupported')));
+        $this->assertTrue(RuleMatcher::hasLanguageDependentRules(RuleMatcher::parseRules(
+            "InAppBrowser unsupported\nlang:zh Vivaldi zh:notice"
+        )));
+
+        $this->assertTrue(RuleMatcher::isValidExternalUrl('https://example.com/path?a=1#b'));
+        $this->assertTrue(RuleMatcher::isValidExternalUrl('http://example.org'));
+        $this->assertFalse(RuleMatcher::isValidExternalUrl('https://'));
+        $this->assertFalse(RuleMatcher::isValidExternalUrl('https:///evil'));
+        $this->assertFalse(RuleMatcher::isValidExternalUrl('javascript:alert(1)'));
+        $this->assertFalse(RuleMatcher::isValidExternalUrl("https://example.com/bad\r\nHeader: x"));
+        $this->assertFalse(RuleMatcher::isValidExternalUrl('https://example.com/has space'));
+        $this->assertFalse(RuleMatcher::isValidExternalUrl('wiki:syntax'));
+    }
+
+    public function testParseRulesCacheReturnsConsistentResultsAcrossEvictions(): void
+    {
+        for ($i = 0; $i < 40; $i++) {
+            $raw = "Agent{$i} target_{$i}";
+            $parsed = RuleMatcher::parseRules($raw);
+            $this->assertSame([
+                [
+                    'pattern' => "Agent{$i}",
+                    'target' => "target_{$i}",
+                    'langs' => [],
+                ],
+            ], $parsed);
+        }
+
+        // Re-parse an evicted key and a retained key
+        $this->assertSame('target_0', RuleMatcher::parseRules('Agent0 target_0')[0]['target']);
+        $this->assertSame('target_39', RuleMatcher::parseRules('Agent39 target_39')[0]['target']);
+    }
 }

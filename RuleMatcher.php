@@ -14,17 +14,36 @@ namespace dokuwiki\plugin\noagent;
  */
 class RuleMatcher
 {
+    /** Hard cap on User-Agent bytes inspected when matching rules */
+    public const MAX_USER_AGENT_BYTES = 1024;
+
+    /** Hard cap on Accept-Language bytes inspected when parsing preferences */
+    public const MAX_ACCEPT_LANGUAGE_BYTES = 512;
+
+    /** Hard cap on comma-separated Accept-Language tokens inspected */
+    public const MAX_ACCEPT_LANGUAGE_ENTRIES = 32;
+
+    /** Maximum distinct raw rules configurations kept in memory */
+    private const MAX_RULES_CACHE_ENTRIES = 32;
+
+    /** @var array<string, array<int, array{pattern: string, target: string, langs: string[]}>> */
+    private static array $parsedRulesCache = [];
+
     /**
      * Parse raw multi-line rules configuration into structured rule definitions.
      *
      * Lines that are malformed or contain an invalid regular expression are skipped
-     * so a bad edit cannot break the wiki.
+     * so a bad edit cannot break the wiki. Results are memoized per raw config string.
      *
      * @param string $raw raw configuration string
      * @return array<int, array{pattern: string, target: string, langs: string[]}>
      */
     public static function parseRules(string $raw): array
     {
+        if (isset(self::$parsedRulesCache[$raw])) {
+            return self::$parsedRulesCache[$raw];
+        }
+
         $rules = [];
         $lines = preg_split('/\r\n|\r|\n/', $raw) ?: [];
 
@@ -61,7 +80,89 @@ class RuleMatcher
             ];
         }
 
+        if (count(self::$parsedRulesCache) >= self::MAX_RULES_CACHE_ENTRIES) {
+            $oldestKey = array_key_first(self::$parsedRulesCache);
+            if ($oldestKey !== null) {
+                unset(self::$parsedRulesCache[$oldestKey]);
+            }
+        }
+        self::$parsedRulesCache[$raw] = $rules;
+
         return $rules;
+    }
+
+    /**
+     * Check whether any parsed rule uses an explicit language filter.
+     *
+     * @param array<int, array{pattern: string, target: string, langs: string[]}> $rules
+     * @return bool
+     */
+    public static function hasLanguageDependentRules(array $rules): bool
+    {
+        foreach ($rules as $rule) {
+            if (!empty($rule['langs'])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Validate an external http(s):// redirect target URL.
+     *
+     * Rejects control characters, whitespace, non-http(s) schemes, and URLs without a host.
+     *
+     * @param string $target
+     * @return bool
+     */
+    public static function isValidExternalUrl(string $target): bool
+    {
+        if (!preg_match('#^https?://#i', $target) || preg_match('/[\x00-\x20\x7F]/', $target)) {
+            return false;
+        }
+
+        $parts = parse_url($target);
+        if (!is_array($parts)) {
+            return false;
+        }
+
+        $scheme = strtolower((string)($parts['scheme'] ?? ''));
+        $host = (string)($parts['host'] ?? '');
+
+        return ($scheme === 'http' || $scheme === 'https') && $host !== '';
+    }
+
+    /**
+     * Bound a User-Agent string to MAX_USER_AGENT_BYTES on a valid UTF-8 boundary
+     * and scrub invalid byte sequences so /.../ui matching cannot fail with PREG_BAD_UTF8_ERROR.
+     *
+     * @param string $userAgent
+     * @return string
+     */
+    public static function normalizeUserAgent(string $userAgent): string
+    {
+        if ($userAgent === '') {
+            return '';
+        }
+
+        $ua = function_exists('mb_strcut')
+            ? mb_strcut($userAgent, 0, self::MAX_USER_AGENT_BYTES, 'UTF-8')
+            : substr($userAgent, 0, self::MAX_USER_AGENT_BYTES);
+
+        if (function_exists('mb_scrub')) {
+            $ua = mb_scrub($ua, 'UTF-8');
+        } elseif (preg_match('//u', $ua) !== 1) {
+            $scrubbed = function_exists('iconv') ? @iconv('UTF-8', 'UTF-8//IGNORE', $ua) : false;
+            $ua = is_string($scrubbed) ? $scrubbed : (preg_replace('/[^\x09\x0A\x0D\x20-\x7E]/', '?', $ua) ?? '');
+        }
+
+        if (strlen($ua) > self::MAX_USER_AGENT_BYTES) {
+            $ua = function_exists('mb_strcut')
+                ? mb_strcut($ua, 0, self::MAX_USER_AGENT_BYTES, 'UTF-8')
+                : substr($ua, 0, self::MAX_USER_AGENT_BYTES);
+        }
+
+        return $ua;
     }
 
     /**
@@ -80,20 +181,35 @@ class RuleMatcher
      *
      * Tags are lowercased with underscores normalized to hyphens, sorted by quality descending
      * while preserving input order for ties. Tags with q=0 and wildcards ('*') are omitted.
+     * Input is capped to MAX_ACCEPT_LANGUAGE_BYTES and MAX_ACCEPT_LANGUAGE_ENTRIES.
      *
      * @param string $header raw HTTP_ACCEPT_LANGUAGE value
      * @return array<string, float>
      */
     public static function parseAcceptLanguage(string $header): array
     {
+        if (strlen($header) > self::MAX_ACCEPT_LANGUAGE_BYTES) {
+            $header = substr($header, 0, self::MAX_ACCEPT_LANGUAGE_BYTES);
+            $lastComma = strrpos($header, ',');
+            if ($lastComma === false) {
+                return [];
+            }
+            $header = substr($header, 0, $lastComma);
+        }
+
         if (trim($header) === '') {
             return [];
         }
 
         $langs = [];
         $seen = [];
+        $entries = array_slice(
+            explode(',', $header, self::MAX_ACCEPT_LANGUAGE_ENTRIES + 1),
+            0,
+            self::MAX_ACCEPT_LANGUAGE_ENTRIES
+        );
 
-        foreach (explode(',', $header) as $entry) {
+        foreach ($entries as $entry) {
             $entry = trim($entry);
             if ($entry === '') {
                 continue;
@@ -143,19 +259,26 @@ class RuleMatcher
      * User-Agent pattern matches before an unconditional matching rule, the best language
      * match (highest quality, then most specific tag, then earliest rule) wins.
      *
+     * When $preferredLangs is a callable, it is invoked lazily at most once and only if
+     * a language-filtered rule matches the User-Agent.
+     *
      * @param array<int, array{pattern: string, target: string, langs: string[]}> $rules
      * @param string $userAgent visitor User-Agent string
-     * @param array<string, float> $preferredLangs ordered language tag => quality map
+     * @param array<string, float>|callable(): array<string, float> $preferredLangs ordered tag => quality map
+     *                                                                              or lazy provider
      * @return array{pattern: string, target: string, langs: string[]}|null
      */
-    public static function match(array $rules, string $userAgent, array $preferredLangs = []): ?array
+    public static function match(array $rules, string $userAgent, array|callable $preferredLangs = []): ?array
     {
+        $userAgent = self::normalizeUserAgent($userAgent);
         if ($userAgent === '') {
             return null;
         }
 
         $bestLangRule = null;
         $bestLangScore = null;
+        $langsResolved = !is_callable($preferredLangs);
+        $resolvedLangs = $langsResolved ? $preferredLangs : [];
 
         foreach ($rules as $rule) {
             if (@preg_match('/' . $rule['pattern'] . '/ui', $userAgent) !== 1) {
@@ -166,7 +289,13 @@ class RuleMatcher
                 return $bestLangRule ?? $rule;
             }
 
-            $score = self::scoreLanguageMatch($rule['langs'], $preferredLangs);
+            if (!$langsResolved) {
+                $resolved = $preferredLangs();
+                $resolvedLangs = is_array($resolved) ? $resolved : [];
+                $langsResolved = true;
+            }
+
+            $score = self::scoreLanguageMatch($rule['langs'], $resolvedLangs);
             if ($score !== null && ($bestLangScore === null || self::isBetterScore($score, $bestLangScore))) {
                 $bestLangRule = $rule;
                 $bestLangScore = $score;
