@@ -157,7 +157,7 @@ class RuleMatcher
         }
 
         if (strlen($ua) > self::MAX_USER_AGENT_BYTES) {
-            $ua = function_exists('mb_strcut')
+            return function_exists('mb_strcut')
                 ? mb_strcut($ua, 0, self::MAX_USER_AGENT_BYTES, 'UTF-8')
                 : substr($ua, 0, self::MAX_USER_AGENT_BYTES);
         }
